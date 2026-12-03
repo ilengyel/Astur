@@ -22,7 +22,7 @@ use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicI64, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering,
 };
 use std::sync::{Condvar, LazyLock, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 mod layout;
 mod yasb;
@@ -39,8 +39,9 @@ use layout::{
 use windows::core::{w, PCWSTR};
 use windows::core::{IUnknown, Interface, GUID};
 use windows::Win32::Foundation::{
-    CloseHandle, LocalFree, BOOL, BOOLEAN, COLORREF, HANDLE, HINSTANCE, HLOCAL, HWND,
-    INVALID_HANDLE_VALUE, LPARAM, LRESULT, LUID, POINT, RECT, SIZE, SYSTEMTIME, WPARAM,
+    CloseHandle, LocalFree, BOOL, BOOLEAN, COLORREF, ERROR_FILE_NOT_FOUND, HANDLE, HINSTANCE,
+    HLOCAL, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, LUID, POINT, RECT, SIZE, SYSTEMTIME,
+    WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     AlphaBlend, BeginPaint, BitBlt, CombineRgn, CreateBitmap, CreateCompatibleBitmap,
@@ -1592,6 +1593,7 @@ unsafe extern "system" fn marker_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM
     } else if msg != 0 && msg == TASKBAR_CREATED_MSG.load(Ordering::Relaxed) {
         // Explorer (re)started: the wallpaper window is a new one.
         wp_explorer_restarted();
+        request_taskbar_status(Vec::new());
         taskbars_sync();
     } else if msg == WM_TIMER && w.0 == TASKBAR_TIMER_ID {
         taskbars_sync();
@@ -2796,7 +2798,6 @@ struct BarWin {
 }
 static BARS: Mutex<Vec<BarWin>> = Mutex::new(Vec::new());
 static TASKBAR_WORKSPACES: AtomicBool = AtomicBool::new(false);
-static TASKBAR_OFFSET: AtomicI32 = AtomicI32::new(0);
 const TASKBAR_TIMER_ID: usize = 20;
 const TASKBAR_HEIGHT: i32 = 28;
 const TASKBAR_PAD: i32 = 4;
@@ -14268,63 +14269,122 @@ fn transpose_rect(r: RECT) -> RECT {
     }
 }
 
-/// Fit wholly inside a revealed taskbar, never over the tray.
-/// None means auto-hidden/off-screen. Err means a user-adjustable placement
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TaskbarAnchor {
+    Start,
+    End,
+}
+
+fn taskbar_anchor(win11: bool, setting: Option<u32>) -> TaskbarAnchor {
+    if win11 && setting != Some(0) {
+        TaskbarAnchor::Start
+    } else {
+        TaskbarAnchor::End
+    }
+}
+
+fn read_taskbar_anchor(win11: bool) -> TaskbarAnchor {
+    if !win11 {
+        return taskbar_anchor(false, None);
+    }
+    let mut value = 0u32;
+    let mut size = std::mem::size_of_val(&value) as u32;
+    // SAFETY: RegGetValueW can write at most `size` bytes into `value`.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"),
+            w!("TaskbarAl"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut value as *mut u32).cast()),
+            Some(&mut size),
+        )
+    };
+    if !(status == ERROR_FILE_NOT_FOUND || (status.is_ok() && value <= 1)) {
+        static WARNED: OnceLock<()> = OnceLock::new();
+        WARNED.get_or_init(|| {
+            log_error!(
+                "taskbar workspaces: unexpected TaskbarAl (status {}, value {value}); using Center",
+                status.0
+            );
+        });
+    }
+    taskbar_anchor(win11, status.is_ok().then_some(value))
+}
+
+fn revealed_taskbar(monitor: RECT, taskbar: RECT, dpi: u32) -> Option<RECT> {
+    let visible = RECT {
+        left: taskbar.left.max(monitor.left),
+        top: taskbar.top.max(monitor.top),
+        right: taskbar.right.min(monitor.right),
+        bottom: taskbar.bottom.min(monitor.bottom),
+    };
+    let vertical = taskbar_vertical(taskbar);
+    let thickness = |r: RECT| {
+        if vertical {
+            r.right - r.left
+        } else {
+            r.bottom - r.top
+        }
+    };
+    (visible.left < visible.right
+        && visible.top < visible.bottom
+        && thickness(visible) >= (thickness(taskbar) - 2).max(dpi_px(16, dpi)))
+    .then_some(visible)
+}
+
+/// Fit wholly inside a revealed taskbar, never over the status area.
+/// None means auto-hidden, off-screen or empty. Err means the full strip
 /// cannot fit; never show a clipped list with unreachable workspace buttons.
 fn taskbar_strip_rect(
     monitor: RECT,
     taskbar: RECT,
-    tray: Option<RECT>,
-    offset: i32,
+    status: Option<RECT>,
+    anchor: TaskbarAnchor,
     count: usize,
     cell: i32,
     dpi: u32,
 ) -> Result<Option<RECT>, &'static str> {
+    let Some(visible) = revealed_taskbar(monitor, taskbar, dpi).filter(|_| count != 0) else {
+        return Ok(None);
+    };
     let vertical = taskbar_vertical(taskbar);
-    let (monitor, taskbar, tray) = if vertical {
-        (
-            transpose_rect(monitor),
-            transpose_rect(taskbar),
-            tray.map(transpose_rect),
-        )
+    let status =
+        status.filter(|r| r.left < r.right && r.top < r.bottom && rects_overlap(r, &visible));
+    let (bar, status) = if vertical {
+        (transpose_rect(visible), status.map(transpose_rect))
     } else {
-        (monitor, taskbar, tray)
+        (visible, status)
     };
-    let height = taskbar.bottom - taskbar.top;
-    if height <= 0 || taskbar.right <= taskbar.left {
-        return Ok(None);
-    }
-    let top = taskbar.top.max(monitor.top);
-    let bottom = taskbar.bottom.min(monitor.bottom);
-    if bottom - top < height - 2 || bottom - top < dpi_px(16, dpi) {
-        return Ok(None);
-    }
     let pad = dpi_px(TASKBAR_PAD, dpi);
-    let left = taskbar.left.max(monitor.left) + dpi_px(offset, dpi);
-    let right = left + count as i32 * dpi_px(cell, dpi) + pad * 2;
-    let limit = taskbar.right.min(monitor.right) - pad;
-    if count == 0 {
-        return Ok(None);
-    }
-    if right > limit {
-        return Err("workspace strip does not fit inside the taskbar; reduce taskbar_offset or workspace_width");
-    }
-    let h = if vertical {
-        bottom - top - pad * 2
-    } else {
-        dpi_px(TASKBAR_HEIGHT, dpi).min(bottom - top - pad * 2)
+    let len = count as i32 * dpi_px(cell, dpi) + pad * 2;
+    let limit = match (anchor, status) {
+        (TaskbarAnchor::End, Some(r)) => r.left,
+        _ => bar.right - pad,
     };
-    let y = top + (bottom - top - h) / 2;
+    let (left, right) = match anchor {
+        TaskbarAnchor::Start => (bar.left, bar.left + len),
+        TaskbarAnchor::End => (limit - len, limit),
+    };
+    if left < bar.left || right > limit {
+        return Err("workspace strip does not fit inside the taskbar; reduce workspace_width");
+    }
+    let height = bar.bottom - bar.top;
+    let h = if vertical {
+        height - pad * 2
+    } else {
+        dpi_px(TASKBAR_HEIGHT, dpi).min(height - pad * 2)
+    };
+    let y = bar.top + (height - h) / 2;
     let strip = RECT {
         left,
         top: y,
         right,
         bottom: y + h,
     };
-    if tray.is_some_and(|t| {
-        strip.left < t.right && strip.right > t.left && strip.top < t.bottom && strip.bottom > t.top
-    }) {
-        return Err("workspace strip overlaps the tray; adjust taskbar_offset or workspace_width");
+    if status.is_some_and(|r| rects_overlap(&strip, &r)) {
+        return Err("workspace strip overlaps the status area; reduce workspace_width");
     }
     Ok(Some(if vertical {
         transpose_rect(strip)
@@ -14333,10 +14393,186 @@ fn taskbar_strip_rect(
     }))
 }
 
+unsafe fn taskbar_child_rect(shell: HWND, class: PCWSTR, taskbar: RECT) -> Option<RECT> {
+    let child = FindWindowExW(shell, None, class, PCWSTR::null()).ok()?;
+    let mut r = RECT::default();
+    (IsWindowVisible(child).as_bool()
+        && GetWindowRect(child, &mut r).is_ok()
+        && r.left < r.right
+        && r.top < r.bottom
+        && rects_overlap(&taskbar, &r))
+    .then_some(r)
+}
+
+unsafe fn native_taskbar_status(shell: HWND, taskbar: RECT) -> Option<RECT> {
+    [
+        w!("TrayNotifyWnd"),
+        w!("ClockButton"),
+        w!("TrayClockWClass"),
+    ]
+    .into_iter()
+    .filter_map(|class| taskbar_child_rect(shell, class, taskbar))
+    .reduce(rect_union)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TaskbarStatusQuery {
+    shell: isize,
+    rect: RECT,
+}
+
+struct TaskbarStatus {
+    targets: Vec<TaskbarStatusQuery>,
+    samples: Vec<(TaskbarStatusQuery, Option<RECT>, Instant)>,
+    next_poll: Option<Instant>,
+    revision: u64,
+    pending: bool,
+}
+
+static TASKBAR_STATUS: (Mutex<TaskbarStatus>, Condvar) = (
+    Mutex::new(TaskbarStatus {
+        targets: Vec::new(),
+        samples: Vec::new(),
+        next_poll: None,
+        revision: 0,
+        pending: false,
+    }),
+    Condvar::new(),
+);
+
+fn request_taskbar_status(targets: Vec<TaskbarStatusQuery>) {
+    let (state, wake) = &TASKBAR_STATUS;
+    let mut state = state.lock().unwrap();
+    if state.targets != targets {
+        state.samples.retain(|(q, _, _)| targets.contains(q));
+        state.targets = targets;
+        state.next_poll = None;
+        state.revision = state.revision.wrapping_add(1);
+        state.pending = false;
+    }
+    let now = Instant::now();
+    if !state.targets.is_empty() && state.next_poll.is_none_or(|next| now >= next) {
+        static STARTED: OnceLock<()> = OnceLock::new();
+        STARTED.get_or_init(|| {
+            if let Err(e) = std::thread::Builder::new()
+                .name("taskbar-status".into())
+                .spawn(taskbar_status_worker)
+            {
+                log_error!("taskbar workspaces: could not start the status area reader: {e}");
+            }
+        });
+        state.next_poll = Some(now + Duration::from_secs(1));
+        state.pending = true;
+        wake.notify_one();
+    }
+}
+
+// None means unresolved; Some(None) means Explorer reported no visible status area.
+fn sampled_taskbar_status(query: TaskbarStatusQuery) -> Option<Option<RECT>> {
+    TASKBAR_STATUS
+        .0
+        .lock()
+        .unwrap()
+        .samples
+        .iter()
+        .find(|(q, _, at)| *q == query && at.elapsed() < Duration::from_secs(3))
+        .map(|&(_, rect, _)| rect)
+}
+
+// Secondary clocks can be XAML elements with no HWND. UI Automation may wait
+// on Explorer's provider, so this worker owns all its COM objects and calls.
+fn taskbar_status_worker() {
+    use windows::core::{BSTR, VARIANT};
+    use windows::Win32::System::Com::{CoUninitialize, COINIT_MULTITHREADED};
+    use windows::Win32::UI::Accessibility::{
+        AutomationElementMode_None, CUIAutomation8, IUIAutomation2, TreeScope_Descendants,
+        UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_IsOffscreenPropertyId,
+    };
+
+    // SAFETY: this worker owns its COM apartment and keeps the objects on this
+    // thread for its lifetime. Only copyable HWNDs and rectangles cross threads.
+    unsafe {
+        if let Err(e) = CoInitializeEx(None, COINIT_MULTITHREADED).ok() {
+            log_error!(
+                "taskbar workspaces: could not initialize COM for the status area reader: {e}"
+            );
+            return;
+        }
+        let init = || -> windows::core::Result<_> {
+            let automation: IUIAutomation2 =
+                CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
+            automation.SetConnectionTimeout(500)?;
+            automation.SetTransactionTimeout(500)?;
+            let condition = automation.CreatePropertyCondition(
+                UIA_AutomationIdPropertyId,
+                &VARIANT::from(BSTR::from("SystemTrayIcon")),
+            )?;
+            let cache = automation.CreateCacheRequest()?;
+            cache.SetAutomationElementMode(AutomationElementMode_None)?;
+            cache.AddProperty(UIA_BoundingRectanglePropertyId)?;
+            cache.AddProperty(UIA_IsOffscreenPropertyId)?;
+            Ok((automation, condition, cache))
+        };
+        let (automation, condition, cache) = match init() {
+            Ok(reader) => reader,
+            Err(e) => {
+                log_error!("taskbar workspaces: could not initialize the status area reader: {e}");
+                CoUninitialize();
+                return;
+            }
+        };
+        let read = |q: TaskbarStatusQuery| -> windows::core::Result<Option<RECT>> {
+            let root = automation.ElementFromHandle(hwnd_from(q.shell))?;
+            let icons = root.FindAllBuildCache(TreeScope_Descendants, &condition, &cache)?;
+            let mut bounds = None;
+            for i in 0..icons.Length()? {
+                let icon = icons.GetElement(i)?;
+                if !icon.CachedIsOffscreen()?.as_bool() {
+                    let r = icon.CachedBoundingRectangle()?;
+                    if r.left < r.right && r.top < r.bottom && rects_overlap(&q.rect, &r) {
+                        bounds = Some(bounds.map_or(r, |other| rect_union(other, r)));
+                    }
+                }
+            }
+            Ok(bounds)
+        };
+        let (state, wake) = &TASKBAR_STATUS;
+        let mut warned = false;
+        loop {
+            let (revision, targets) = {
+                let mut state = wake
+                    .wait_while(state.lock().unwrap(), |s| !s.pending)
+                    .unwrap();
+                state.pending = false;
+                (state.revision, state.targets.clone())
+            };
+            for q in targets {
+                let bounds = read(q);
+                if let Err(e) = &bounds {
+                    if !warned {
+                        log_error!(
+                            "taskbar workspaces: could not read Explorer's status area: {e}"
+                        );
+                        warned = true;
+                    }
+                }
+                let mut state = state.lock().unwrap();
+                if state.revision != revision {
+                    break;
+                }
+                state.samples.retain(|(key, _, _)| *key != q);
+                if let Ok(bounds) = bounds {
+                    state.samples.push((q, bounds, Instant::now()));
+                }
+            }
+        }
+    }
+}
+
 unsafe fn taskbars_configure(marker: HWND) {
     if TASKBAR_WORKSPACES.load(Ordering::Relaxed) {
         // Explorer's auto-hide does not reliably broadcast a work-area change.
-        // Poll geometry only, never a foreign window's message queue.
+        // Poll geometry and alignment here, never a foreign window's message queue.
         if SetTimer(marker, TASKBAR_TIMER_ID, 250, None) == 0 {
             log_error!("taskbar workspaces: could not start the taskbar tracking timer");
         }
@@ -14351,6 +14587,8 @@ unsafe fn taskbars_configure(marker: HWND) {
 unsafe fn taskbars_sync() {
     let mut wins = std::mem::take(&mut *TASKBARS.lock().unwrap());
     let enabled = TASKBAR_WORKSPACES.load(Ordering::Relaxed);
+    let win11 = enabled && windows_11();
+    let anchor = read_taskbar_anchor(win11);
     let mut monitors: Vec<(isize, RECT)> = Vec::new();
     let mut shells = Vec::new();
     if enabled {
@@ -14387,6 +14625,7 @@ unsafe fn taskbars_sync() {
     let fg_app = enabled && is_app_surface(fg) && GetWindowRect(fg, &mut fg_rect).is_ok();
     let fg_mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONULL).0 as isize;
     let mut shown = Vec::new();
+    let mut status_queries = Vec::new();
     for (index, &(hmon, monitor)) in monitors.iter().enumerate() {
         if !config::bar_on(mask, index, hmon == primary)
             || (fg_app && fg_mon == hmon && rect_covers_monitor(fg_rect, monitor))
@@ -14403,20 +14642,35 @@ unsafe fn taskbars_sync() {
         if !IsWindowVisible(shell).as_bool() || GetWindowRect(shell, &mut taskbar).is_err() {
             continue;
         }
-        let mut tray_rect = None;
-        if let Ok(tray) = FindWindowExW(shell, None, w!("TrayNotifyWnd"), PCWSTR::null()) {
-            let mut r = RECT::default();
-            if IsWindowVisible(tray).as_bool() && GetWindowRect(tray, &mut r).is_ok() {
-                tray_rect = Some(r);
-            }
-        }
         let count = counts.iter().find(|m| m.0 == hmon).map_or(0, |m| m.1);
         let dpi = monitor_dpi(hmon);
+        let mut status = native_taskbar_status(shell, taskbar);
+        if status.is_none()
+            && win11
+            && count != 0
+            && revealed_taskbar(monitor, taskbar, dpi).is_some()
+            && taskbar_child_rect(
+                shell,
+                w!("Windows.UI.Composition.DesktopWindowContentBridge"),
+                taskbar,
+            )
+            .is_some()
+        {
+            let query = TaskbarStatusQuery {
+                shell: shell.0 as isize,
+                rect: taskbar,
+            };
+            status_queries.push(query);
+            let Some(sample) = sampled_taskbar_status(query) else {
+                continue;
+            };
+            status = sample;
+        }
         let target = taskbar_strip_rect(
             monitor,
             taskbar,
-            tray_rect,
-            TASKBAR_OFFSET.load(Ordering::Relaxed),
+            status,
+            anchor,
             count,
             BAR_CELL.load(Ordering::Relaxed) as i32,
             dpi,
@@ -14512,6 +14766,7 @@ unsafe fn taskbars_sync() {
         barhit_publish(t.bar.hwnd, Some(rect));
         shown.push(t.bar.hwnd);
     }
+    request_taskbar_status(status_queries);
     for t in &mut wins {
         if t.bar.hwnd != 0 && !shown.contains(&t.bar.hwnd) {
             let _ = ShowWindow(hwnd_from(t.bar.hwnd), SW_HIDE);
@@ -18452,7 +18707,6 @@ fn bar_shows(cfg: &Config, w: &str) -> bool {
 /// (so they need no Config in hand). Call at startup and on every reload.
 fn apply_bar_statics(cfg: &Config) {
     TASKBAR_WORKSPACES.store(cfg.taskbar_workspaces, Ordering::Relaxed);
-    TASKBAR_OFFSET.store(cfg.taskbar_offset, Ordering::Relaxed);
     BAR_HEIGHT.store(
         if cfg.bar_enabled {
             cfg.bar_height as isize
@@ -29584,48 +29838,22 @@ mod tests {
     }
 
     #[test]
-    fn taskbar_strip_fits_each_dpi_and_never_partially_covers_the_tray() {
-        let monitor = rect(-1920, -1080, 0, 0);
-        let bottom = rect(-1920, -48, 0, 0);
-        let tray = Some(rect(-160, -48, 0, 0));
-        assert_eq!(
-            taskbar_strip_rect(monitor, bottom, tray, 180, 5, 34, 96).unwrap(),
-            Some(rect(-1740, -38, -1562, -10)),
-        );
-        let top = rect(-1920, -1080, 0, -1008);
-        assert_eq!(
-            taskbar_strip_rect(monitor, top, None, 180, 5, 34, 144).unwrap(),
-            Some(rect(-1650, -1065, -1383, -1023)),
-        );
-        assert!(taskbar_strip_rect(
-            monitor,
-            bottom,
-            Some(rect(-1600, -48, 0, 0)),
-            180,
-            5,
-            34,
-            96
-        )
-        .is_err());
-        assert!(taskbar_strip_rect(monitor, bottom, tray, 1900, 5, 34, 96).is_err());
-        assert_eq!(
-            taskbar_strip_rect(monitor, bottom, tray, 180, 0, 34, 96).unwrap(),
-            None,
-        );
-        for hidden in [rect(-1920, -2, 0, 46), rect(-1920, -1126, 0, -1078)] {
-            assert_eq!(
-                taskbar_strip_rect(monitor, hidden, None, 180, 5, 34, 96).unwrap(),
-                None,
-            );
-        }
+    fn taskbar_alignment_follows_explorer_with_platform_defaults() {
+        use TaskbarAnchor::{End, Start};
+        assert_eq!(taskbar_anchor(true, Some(1)), Start);
+        assert_eq!(taskbar_anchor(true, Some(0)), End);
+        assert_eq!(taskbar_anchor(true, None), Start);
+        assert_eq!(taskbar_anchor(true, Some(99)), Start);
+        assert_eq!(taskbar_anchor(false, None), End);
+        assert_eq!(taskbar_anchor(false, Some(1)), End);
     }
 
     #[test]
-    fn taskbar_strip_handles_all_edges_autohide_and_full_tray_rectangles() {
+    fn taskbar_strip_anchors_on_each_edge_at_each_dpi() {
+        use TaskbarAnchor::{End, Start};
         let monitor = rect(-1920, -1080, 0, 0);
         for dpi in [96, 144, 192] {
             let pad = dpi_px(TASKBAR_PAD, dpi);
-            let offset = dpi_px(180, dpi);
             let length = 5 * dpi_px(34, dpi) + 2 * pad;
             for bar in [
                 rect(-1920, -1080, -1824, 0),
@@ -29634,51 +29862,30 @@ mod tests {
                 rect(-1920, -96, 0, 0),
             ] {
                 let vertical = taskbar_vertical(bar);
-                let strip = taskbar_strip_rect(monitor, bar, None, 180, 5, 34, dpi)
-                    .unwrap()
-                    .unwrap();
-                if vertical {
-                    assert_eq!(
-                        strip,
-                        rect(
-                            bar.left + pad,
-                            bar.top + offset,
-                            bar.right - pad,
-                            bar.top + offset + length
-                        )
-                    );
+                let (leading, trailing, status) = if vertical {
+                    (bar.top, bar.bottom, rect(bar.left, -160, bar.right, -12))
                 } else {
-                    assert_eq!(strip.left, bar.left + offset);
-                    assert_eq!(strip.right - strip.left, length);
-                    assert_eq!(strip.bottom - strip.top, dpi_px(TASKBAR_HEIGHT, dpi));
-                }
-                // A tray on either end of the strip, not merely to its right.
-                for tray in [
-                    strip,
-                    rect(
-                        strip.left - 10,
-                        strip.top - 10,
-                        strip.left + 1,
-                        strip.top + 1,
-                    ),
-                    rect(
-                        strip.right - 1,
-                        strip.bottom - 1,
-                        strip.right + 10,
-                        strip.bottom + 10,
-                    ),
+                    (bar.left, bar.right, rect(-160, bar.top, -12, bar.bottom))
+                };
+                for (anchor, area, start) in [
+                    (Start, Some(status), leading),
+                    (End, Some(status), -160 - length),
+                    (End, None, trailing - pad - length),
                 ] {
-                    assert!(taskbar_strip_rect(monitor, bar, Some(tray), 180, 5, 34, dpi).is_err());
-                }
-                // Sharing an axis range alone is not a two-dimensional overlap.
-                for tray in [
-                    rect(strip.left, strip.bottom, strip.right, strip.bottom + 20),
-                    rect(strip.right, strip.top, strip.right + 20, strip.bottom),
-                ] {
-                    assert_eq!(
-                        taskbar_strip_rect(monitor, bar, Some(tray), 180, 5, 34, dpi).unwrap(),
-                        Some(strip)
-                    );
+                    let placed = taskbar_strip_rect(monitor, bar, area, anchor, 5, 34, dpi)
+                        .unwrap()
+                        .unwrap();
+                    if vertical {
+                        assert_eq!(
+                            placed,
+                            rect(bar.left + pad, start, bar.right - pad, start + length)
+                        );
+                    } else {
+                        assert_eq!((placed.left, placed.right), (start, start + length));
+                        let h = dpi_px(TASKBAR_HEIGHT, dpi);
+                        assert_eq!(placed.bottom - placed.top, h);
+                        assert_eq!(placed.top, bar.top + (bar.bottom - bar.top - h) / 2);
+                    }
                 }
             }
             for hidden in [
@@ -29687,11 +29894,100 @@ mod tests {
                 rect(-1920, -1174, 0, -1078),
                 rect(-1920, -2, 0, 94),
             ] {
-                assert_eq!(
-                    taskbar_strip_rect(monitor, hidden, None, 180, 5, 34, dpi).unwrap(),
-                    None
-                );
+                for anchor in [Start, End] {
+                    assert_eq!(
+                        taskbar_strip_rect(monitor, hidden, None, anchor, 5, 34, dpi).unwrap(),
+                        None
+                    );
+                }
             }
+        }
+    }
+
+    #[test]
+    fn taskbar_strip_skips_empty_and_rejects_clipping_or_status_overlap() {
+        use TaskbarAnchor::{End, Start};
+        let monitor = rect(-1920, -1080, 0, 0);
+        let bar = rect(-1930, -48, 5, 0);
+        let place = |status, anchor, count, cell| {
+            taskbar_strip_rect(monitor, bar, status, anchor, count, cell, 96)
+        };
+        assert_eq!(
+            place(None, Start, 5, 34),
+            Ok(Some(rect(-1920, -38, -1742, -10)))
+        );
+        assert_eq!(place(None, End, 5, 34), Ok(Some(rect(-182, -38, -4, -10))));
+        assert_eq!(place(None, End, 0, 34), Ok(None));
+        assert!(place(None, Start, 20, 200).is_err());
+        let status = Some(rect(-1760, -48, 0, 0));
+        assert!(place(status, Start, 5, 34).is_err());
+        assert!(place(status, End, 5, 34).is_err());
+        // A rectangle wholly off the taskbar is not a visible status area.
+        let offscreen = Some(rect(-100, 0, 0, 20));
+        assert_eq!(place(offscreen, End, 5, 34), place(None, End, 5, 34));
+        // On the taskbar, but not across the painted strip.
+        let above_strip = Some(rect(-1920, -48, -1900, -38));
+        assert_eq!(place(above_strip, Start, 5, 34), place(None, Start, 5, 34));
+    }
+
+    #[test]
+    #[ignore = "requires a Windows 11 secondary taskbar with a visible XAML clock"]
+    fn secondary_xaml_status_area_supplies_the_strip_anchor() {
+        // SAFETY: this test only reads Explorer's windows. It never writes to the
+        // registry, creates an overlay or sends an input event.
+        let (query, dpi) = unsafe {
+            // Both the native test thread and the worker need the same DPI context.
+            SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).unwrap();
+            let shell =
+                FindWindowExW(None, None, w!("Shell_SecondaryTrayWnd"), PCWSTR::null()).unwrap();
+            let mut r = RECT::default();
+            GetWindowRect(shell, &mut r).unwrap();
+            assert!(native_taskbar_status(shell, r).is_none());
+            assert!(taskbar_child_rect(
+                shell,
+                w!("Windows.UI.Composition.DesktopWindowContentBridge"),
+                r,
+            )
+            .is_some());
+            let dpi = monitor_dpi(MonitorFromWindow(shell, MONITOR_DEFAULTTONEAREST).0 as isize);
+            (
+                TaskbarStatusQuery {
+                    shell: shell.0 as isize,
+                    rect: r,
+                },
+                dpi,
+            )
+        };
+        let start = Instant::now();
+        let sample = loop {
+            request_taskbar_status(vec![query]);
+            if let Some(sample) = sampled_taskbar_status(query) {
+                break sample;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "no Explorer status sample"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        request_taskbar_status(Vec::new());
+        let status = sample
+            .unwrap_or_else(|| panic!("no visible secondary status area in {:?}", query.rect));
+        let strip = taskbar_strip_rect(
+            query.rect,
+            query.rect,
+            Some(status),
+            TaskbarAnchor::End,
+            3,
+            34,
+            dpi,
+        )
+        .unwrap()
+        .unwrap();
+        if taskbar_vertical(query.rect) {
+            assert_eq!(strip.bottom, status.top);
+        } else {
+            assert_eq!(strip.right, status.left);
         }
     }
 

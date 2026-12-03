@@ -109,15 +109,18 @@ them.
   are configurable.
 - **Taskbar workspaces**: an optional workspace-only strip over the Windows
   taskbar, without injecting into or modifying Explorer. In Settings, open
-  **Status bar**, choose **No bar**, then turn on **Taskbar workspaces**.
-  Adjust **Taskbar offset** to an unused area clear of Start and pinned apps.
+  **Status bar** and choose **Taskbar workspaces**. The other choices are
+  **Astur bar**, **YASB**, and **No bar**. Settings enables only one at a time.
+  With centered taskbar icons, the strip starts at the left or top edge.
+  Otherwise it sits to the left of the status area or above it on a vertical
+  taskbar. Without a status area it sits at the right or bottom.
   The strip reuses workspace labels, colours, active/occupied marks, clicks,
   wheel switching and the `monitors` selection. It reserves no extra tiling
   space, follows taskbars on all four edges and their auto-hide, and rediscovers them
   after Explorer restarts. Windows does not reserve space for the strip:
   app buttons can overlap it as the taskbar fills up. Vertical taskbars stack
   upright labels in buttons sized to the taskbar's width. A strip that cannot
-  fit or would overlap the tray hides and logs why.
+  fit without covering the status area hides and logs why.
 - **Animations** — workspace switches animate with a composited overlay:
   `slide`, `spring` (overshoot-and-settle, Hyprland-style), `fade`, or `off`. Windows
   also **glide** to new slots (re-tile, open/close reflow, scrolling, resizes,
@@ -349,10 +352,9 @@ everything, which also repairs any window left mis-styled:
   separator style, hover and the title's format and weight.
   A `shape` line overrides `floating`.
   For workspace controls on the Windows taskbar instead of the full status
-  bar, set `enabled = false`, `taskbar_workspaces = true`, and adjust
-  `taskbar_offset = 0` in logical pixels from each taskbar's left edge,
-  or its top edge when vertical.
-  For low horizontal offsets, set Windows taskbar alignment to **Center**.
+  bar, set `enabled = false` and `taskbar_workspaces = true`. The bar flags
+  remain independent in hand-edited files, including `yasb_enabled` in
+  `astur.conf`.
   Taskbar buttons use fixed `workspace_width` cells along the taskbar, clip long labels, and
   omit app icons. This overlay remains available with `height = 0`; its
   horizontal height is up to 28 logical pixels, limited by the taskbar.
@@ -405,8 +407,9 @@ crate, no workspace).
 
 Use YASB's existing GlazeWM workspace widget with Astur's optional localhost
 WebSocket server: live workspace indicators, app icons, click-to-switch and wheel
-cycling, including per-monitor workspaces. Open **Settings > Integrations**
-to enable it, choose a port, and copy the widget configuration and example CSS.
+cycling, including per-monitor workspaces. Choose **YASB** under **Settings >
+Status bar**, then use **Integrations** to choose a port and copy the widget
+configuration and example CSS.
 Alternatively, set `yasb_enabled = true` in `astur.conf` and connect the widget
 to `ws://127.0.0.1:6123`.
 See [setup and ready-to-merge YASB configuration](integrations/yasb/README.md).
