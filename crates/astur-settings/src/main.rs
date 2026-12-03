@@ -764,7 +764,7 @@ impl App {
             self.backed_up = true;
         }
         self.cfg = stamp(&self.cfg, p);
-        self.cfg.bar_enabled = true;
+        BarMode::Astur.apply(&mut self.cfg);
         self.commit();
     }
 
@@ -1228,7 +1228,7 @@ impl App {
                 .find(|p| preset_diff(&self.cfg, &stamp(&self.cfg, p)).is_empty())
                 .map_or("", |p| p.name)
         } else {
-            "off"
+            ""
         };
         let (mut preset, mut all_keys) = (None, false);
         let launcher = format!("App launcher ({}Space)", mk(&self.cfg));
@@ -1241,7 +1241,7 @@ impl App {
             note(ui, "The basics, one click each. Every change applies at once, and Undo (Ctrl+Z) takes it back.");
             theme_row(ui, f, &mut c.theme, &d.theme);
             layout_row(ui, f, &mut c.layout, &d.layout);
-            preset = bar_style_row(ui, f, bar_now, &mut c.bar_enabled);
+            preset = bar_style_row(ui, f, bar_now, c);
             toggle(
                 ui,
                 f,
@@ -1272,9 +1272,16 @@ impl App {
                 all_keys |= ui.link("See every shortcut").clicked();
             });
             section(ui, f, "Quick switches");
+            bar_mode_toggle(
+                ui,
+                f,
+                ("Astur bar", "Use Astur's own bar. Turn it off to select No bar.", BAR_MODE_KEYS),
+                c,
+                BarMode::Astur,
+                true,
+            );
             for (meta, v, dv) in [
                 ((TILE_LABEL, tile.as_str(), "start_tiled"), &mut c.start_tiled, d.start_tiled),
-                (("Status bar", "Workspaces, the window title and system stats on your screens (which ones: Status bar page).", "enabled"), &mut c.bar_enabled, d.bar_enabled),
                 ((launcher.as_str(), "Search apps, files, sums and the web.", "launcher_enabled"), &mut c.launcher_enabled, d.launcher_enabled),
                 (("Focus follows mouse", "Pointing at a window makes it the active one, no click needed.", "focus_follows_mouse"), &mut c.focus_follows_mouse, d.focus_follows_mouse),
             ] {
@@ -2013,31 +2020,7 @@ impl App {
     fn bar(&mut self, ui: &mut Ui) {
         let (c, f) = (&mut self.cfg, &mut self.find);
         section(ui, f, "Bar");
-        let now = match (c.bar_enabled, c.yasb_enabled) {
-            (true, _) => "astur",
-            (false, true) => "yasb",
-            _ => "none",
-        };
-        let mut which = now.to_string();
-        seg_row(
-            ui,
-            f,
-            (
-                "Status bar",
-                "Astur's own bar, YASB showing Astur's workspaces, or no bar.",
-                "enabled, yasb_enabled",
-            ),
-            &mut which,
-            "astur",
-            &[("astur", "Astur bar"), ("yasb", "YASB"), ("none", "No bar")],
-        );
-        if which != now {
-            c.bar_enabled = which == "astur";
-            if which != "astur" {
-                c.yasb_enabled = which == "yasb";
-            }
-        }
-        taskbar_rows(ui, f, c, &self.def);
+        bar_mode_row(ui, f, c);
         let mut go_yasb = false;
         if !f.on() {
             if c.bar_enabled {
@@ -2905,12 +2888,13 @@ impl App {
         let (c, d, f) = (&mut self.cfg, &self.def, &mut self.find);
         let mut go_bar = false;
         section(ui, f, "YASB");
-        toggle(
+        bar_mode_toggle(
             ui,
             f,
-            ("YASB workspaces", "Show Astur workspaces in YASB, with live indicators, app icons and click or wheel switching.", "yasb_enabled"),
-            &mut c.yasb_enabled,
-            d.yasb_enabled,
+            ("YASB workspaces", "Use YASB instead of the Astur bar or taskbar workspaces, with live indicators, app icons and click or wheel switching.", BAR_MODE_KEYS),
+            c,
+            BarMode::Yasb,
+            false,
         );
         when(ui, f, c.yasb_enabled, |ui, f| {
             row(
@@ -2945,7 +2929,11 @@ impl App {
                 });
                 ui.add_space(8.0);
                 ui.label(RichText::new("Set up YASB").family(semibold()));
-                ui.label("1. Turn on YASB workspaces above.");
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("1. Turn on YASB workspaces above, or choose YASB on the");
+                    go_bar = ui.link("Status bar").clicked();
+                    ui.label("page.");
+                });
                 ui.label("2. Merge the widget YAML into YASB's config.yaml. If a widgets section already exists, add astur_workspaces inside it.");
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Copy widget YAML").clicked() {
@@ -2962,11 +2950,7 @@ impl App {
                         egui::ScrollArea::horizontal().show(ui, |ui| ui.code(&yaml));
                     });
                 ui.label("3. Add astur_workspaces to your bar's widgets.left list. In that bar's window_flags, set windows_app_bar: true to reserve space for YASB.");
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("4. Reload YASB, then turn off Astur's own bar on the");
-                    go_bar = ui.link("Status bar").clicked();
-                    ui.label("page.");
-                });
+                ui.label("4. Reload YASB.");
                 ui.add_space(4.0);
                 ui.label(RichText::new("Uses YASB's GlazeWM workspace widget. GlazeWM itself must be stopped. Binding-mode and tiling-direction widgets are not supported.").color(sub(ui)));
             });
@@ -3645,28 +3629,97 @@ fn scratch_window_row(ui: &mut Ui, f: &mut Find, c: &mut Config, d: &Config) {
     }
 }
 
-/// Home's bar style: a preset by name (`now`: the one the bar is, "" for its
-/// own, "off" for no bar), or no bar. Returns the preset to apply, which
-/// also turns the bar on.
+const BAR_MODE_KEYS: &str = "enabled, taskbar_workspaces, yasb_enabled";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BarMode {
+    Astur,
+    Taskbar,
+    Yasb,
+    None,
+}
+
+impl BarMode {
+    const OPTIONS: [(Self, &'static str); 4] = [
+        (Self::Astur, "Astur bar"),
+        (Self::Taskbar, "Taskbar workspaces"),
+        (Self::Yasb, "YASB"),
+        (Self::None, "No bar"),
+    ];
+
+    fn current(c: &Config) -> Self {
+        match (c.bar_enabled, c.yasb_enabled, c.taskbar_workspaces) {
+            (true, _, _) => Self::Astur,
+            (_, true, _) => Self::Yasb,
+            (_, _, true) => Self::Taskbar,
+            _ => Self::None,
+        }
+    }
+
+    fn flags(self) -> (bool, bool, bool) {
+        (
+            self == Self::Astur,
+            self == Self::Taskbar,
+            self == Self::Yasb,
+        )
+    }
+
+    fn apply(self, c: &mut Config) {
+        (c.bar_enabled, c.taskbar_workspaces, c.yasb_enabled) = self.flags();
+    }
+}
+
+fn bar_mode_row(ui: &mut Ui, f: &mut Find, c: &mut Config) {
+    let meta = (
+        "Status bar",
+        "Use Astur's bar, show workspaces on the Windows taskbar or in YASB, or show no bar.",
+        BAR_MODE_KEYS,
+    );
+    let mut picked = None;
+    let modified = (c.bar_enabled, c.taskbar_workspaces, c.yasb_enabled) != BarMode::Astur.flags();
+    if row_core(ui, f, meta, modified, true, |ui| {
+        ui.horizontal(|ui| {
+            picked = seg_pick(ui, BarMode::current(c), &BarMode::OPTIONS);
+        });
+    }) {
+        picked = Some(BarMode::Astur);
+    }
+    if let Some(mode) = picked {
+        mode.apply(c);
+    }
+}
+
+fn bar_mode_toggle(ui: &mut Ui, f: &mut Find, meta: Meta, c: &mut Config, mode: BarMode, d: bool) {
+    let mut on = BarMode::current(c) == mode;
+    if toggle(ui, f, meta, &mut on, d) {
+        (if on { mode } else { BarMode::None }).apply(c);
+    }
+}
+
+/// Home's preset picker also offers the modes that don't use an Astur preset.
 fn bar_style_row(
     ui: &mut Ui,
     f: &mut Find,
     now: &str,
-    bar_on: &mut bool,
+    c: &mut Config,
 ) -> Option<&'static BarPreset> {
-    let shown = match now {
-        "off" => "No bar",
-        "" => "Your own style",
-        n => BAR_PRESETS
+    let mode = BarMode::current(c);
+    let shown = if mode == BarMode::Astur {
+        BAR_PRESETS
             .iter()
-            .find(|p| p.name == n)
-            .map_or(n, |p| p.label),
+            .find(|p| p.name == now)
+            .map_or("Your own style", |p| p.label)
+    } else {
+        BarMode::OPTIONS
+            .iter()
+            .find(|&&(choice, _)| choice == mode)
+            .map_or("", |&(_, label)| label)
     };
     let mut apply = None;
     let meta = (
         "Status bar style",
-        "The bar with your workspaces, the clock and more. The Status bar page has previews, which screens show it and every detail.",
-        "enabled, palette, shape",
+        "Choose an Astur bar preset or switch to taskbar workspaces, YASB or no bar. See the Status bar page for previews and settings.",
+        "enabled, taskbar_workspaces, yasb_enabled, palette, shape",
     );
     if row_core(ui, f, meta, now != BAR_PRESETS[0].name, false, |ui| {
         egui::ComboBox::from_id_salt("home-bar-style")
@@ -3675,7 +3728,7 @@ fn bar_style_row(
             .show_ui(ui, |ui| {
                 for p in BAR_PRESETS {
                     if ui
-                        .selectable_label(now == p.name, p.label)
+                        .selectable_label(mode == BarMode::Astur && now == p.name, p.label)
                         .on_hover_text(p.blurb)
                         .clicked()
                     {
@@ -3683,44 +3736,16 @@ fn bar_style_row(
                     }
                 }
                 ui.separator();
-                if ui.selectable_label(now == "off", "No bar").clicked() {
-                    *bar_on = false;
+                for (choice, label) in BarMode::OPTIONS.into_iter().skip(1) {
+                    if ui.selectable_label(mode == choice, label).clicked() {
+                        choice.apply(c);
+                    }
                 }
             });
     }) {
         apply = BAR_PRESETS.first();
     }
     apply
-}
-
-fn taskbar_rows(ui: &mut Ui, f: &mut Find, c: &mut Config, d: &Config) {
-    toggle(
-        ui,
-        f,
-        (
-            "Taskbar workspaces",
-            "All four edges. No bar hides the top bar.",
-            "taskbar_workspaces",
-        ),
-        &mut c.taskbar_workspaces,
-        d.taskbar_workspaces,
-    );
-    when(ui, f, c.taskbar_workspaces, |ui, f| {
-        row(
-            ui,
-            f,
-            (
-                "Taskbar offset",
-                "From left, or top if vertical.\nRecomend 0 px with Windows taskbar alignment set to center.",
-                "taskbar_offset",
-            ),
-            &mut c.taskbar_offset,
-            &d.taskbar_offset,
-            |ui, value| {
-                ui.add(egui::DragValue::new(value).range(0..=10000).suffix(" px"));
-            },
-        );
-    });
 }
 
 /// Home's window gaps: one size for the edges and between windows.
@@ -4439,7 +4464,14 @@ fn switch(ui: &mut Ui, on: &mut bool, label: &str) {
 /// a right-to-left row the options are added in reverse so they still read
 /// left to right.
 fn seg(ui: &mut Ui, v: &mut String, opts: &[(&str, &str)]) {
+    if let Some(picked) = seg_pick(ui, v.as_str(), opts) {
+        *v = picked.to_string();
+    }
+}
+
+fn seg_pick<T: Copy + PartialEq>(ui: &mut Ui, v: T, opts: &[(T, &str)]) -> Option<T> {
     let rtl = ui.layout().main_dir() == egui::Direction::RightToLeft;
+    let mut picked = None;
     egui::Frame::new()
         .fill(ui.visuals().extreme_bg_color)
         .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
@@ -4447,9 +4479,9 @@ fn seg(ui: &mut Ui, v: &mut String, opts: &[(&str, &str)]) {
         .inner_margin(Margin::same(2))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            let mut each = |&(o, l): &(&str, &str)| {
-                if ui.selectable_label(v.as_str() == o, l).clicked() {
-                    *v = o.to_string();
+            let mut each = |&(o, l): &(T, &str)| {
+                if ui.selectable_label(v == o, l).clicked() {
+                    picked = Some(o);
                 }
             };
             if rtl {
@@ -4458,6 +4490,7 @@ fn seg(ui: &mut Ui, v: &mut String, opts: &[(&str, &str)]) {
                 opts.iter().for_each(&mut each);
             }
         });
+    picked
 }
 
 /// One table row: framed, its fields wrapping on a narrow window, with a red
@@ -5961,7 +5994,7 @@ fn conf_file(key: &str) -> &'static str {
 }
 
 /// A row's hover text: its keys under the file each lives in. One row can
-/// write both files (Status bar: `enabled` and astur.conf's `yasb_enabled`),
+/// write both files (Status bar writes `yasb_enabled` to astur.conf),
 /// and a key put in the wrong file overrides what Settings writes.
 fn key_files(keys: &str) -> String {
     let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
@@ -6221,7 +6254,6 @@ fn conf_pairs(c: &Config) -> (Pairs, Pairs) {
     let mut nav_updates: Vec<(&str, String)> = vec![
         ("enabled", b(c.bar_enabled)),
         ("taskbar_workspaces", b(c.taskbar_workspaces)),
-        ("taskbar_offset", c.taskbar_offset.to_string()),
         ("height", c.bar_height.to_string()),
         ("bottom", b(c.bar_bottom)),
         ("padding", c.bar_padding.to_string()),
@@ -9536,25 +9568,105 @@ mod tests {
     }
 
     #[test]
-    fn taskbar_controls_save_and_undo_without_enabling_the_top_bar() {
-        let paths = temp_paths("taskbar", "", "# keep this\nenabled = false\n");
+    fn status_bar_picker_saves_and_undoes_one_mode_across_files() {
+        let paths = temp_paths(
+            "bar-mode",
+            "yasb_enabled = true\n",
+            "# keep this\nenabled = true\ntaskbar_workspaces = true\n",
+        );
         let mut app = App::load(paths.clone());
-        app.cfg.taskbar_workspaces = true;
-        app.cfg.taskbar_offset = 320;
+        let flags = || {
+            let [wm, nav] = paths
+                .each_ref()
+                .map(|p| std::fs::read_to_string(p).unwrap());
+            assert!(nav.contains("# keep this\nenabled = "));
+            let c = parse_pair(&wm, &nav);
+            (c.bar_enabled, c.taskbar_workspaces, c.yasb_enabled)
+        };
+        let ctx = egui::Context::default();
+        setup_look(&ctx);
+        ctx.data_mut(|d| d.insert_temp(icons_id(), false));
+        let frame = |app: &mut App, events, integrations| {
+            ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.set_max_width(500.0);
+                        if integrations {
+                            app.integrations(ui);
+                        } else {
+                            bar_mode_row(ui, &mut app.find, &mut app.cfg);
+                        }
+                    });
+                },
+            )
+        };
+        let _ = frame(&mut app, vec![], false);
+        app.cfg.inner_gap += 1;
         app.commit();
-        assert!(app.error.is_none(), "{:?}", app.error);
-        let text = std::fs::read_to_string(&paths[1]).unwrap();
-        let c = parse_pair("", &text);
-        assert!(text.contains("# keep this"));
-        assert!(c.taskbar_workspaces);
-        assert_eq!(c.taskbar_offset, 320);
-        assert!(!c.bar_enabled);
+        assert_eq!(flags(), (true, true, true));
+
+        fn control_center(shape: &egui::Shape, label: Option<&str>) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(t) if Some(t.galley.text()) == label => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                egui::Shape::Rect(r)
+                    if label.is_none() && r.rect.size() == egui::vec2(40.0, 20.0) =>
+                {
+                    Some(r.rect.center())
+                }
+                egui::Shape::Vec(v) => v.iter().find_map(|s| control_center(s, label)),
+                _ => None,
+            }
+        }
+        let click = |app: &mut App, label: Option<&str>| {
+            let integrations = label.is_none();
+            let pos = frame(app, vec![], integrations)
+                .shapes
+                .iter()
+                .find_map(|s| control_center(&s.shape, label))
+                .unwrap();
+            let _ = frame(app, vec![egui::Event::PointerMoved(pos)], integrations);
+            for pressed in [true, false] {
+                let _ = frame(
+                    app,
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    integrations,
+                );
+            }
+            app.commit();
+            assert!(app.error.is_none(), "{:?}", app.error);
+        };
+
+        // Clicking an already selected mode is still an explicit edit.
+        click(&mut app, Some("Astur bar"));
+        assert_eq!(flags(), (true, false, false));
         app.undo();
-        assert!(app.error.is_none(), "{:?}", app.error);
-        let c = parse_pair("", &std::fs::read_to_string(&paths[1]).unwrap());
-        assert!(!c.taskbar_workspaces);
-        assert_eq!(c.taskbar_offset, 0);
-        assert!(!c.bar_enabled);
+        assert_eq!(flags(), (true, true, true));
+        click(&mut app, Some("Taskbar workspaces"));
+        assert_eq!(flags(), (false, true, false));
+        click(&mut app, Some("YASB"));
+        assert_eq!(flags(), (false, false, true));
+        app.undo();
+        assert_eq!(flags(), (false, true, false));
+        click(&mut app, Some("No bar"));
+        assert_eq!(flags(), (false, false, false));
+        click(&mut app, Some("\u{21BA}"));
+        assert_eq!(flags(), (true, false, false));
+        // The Integrations switch also replaces any active bar.
+        click(&mut app, None);
+        assert_eq!(flags(), (false, false, true));
+        click(&mut app, None);
+        assert_eq!(flags(), (false, false, false));
         std::fs::remove_dir_all(paths[0].parent().unwrap()).unwrap();
     }
 
@@ -10976,12 +11088,14 @@ key_close_window = F4
 
     #[test]
     fn a_preset_is_one_undo_step_and_backs_up_navbar_conf() {
-        let nav = "height = 30\nfloating = true\n";
-        let paths = temp_paths("preset", "", nav);
+        let nav = "height = 30\nfloating = true\nenabled = false\ntaskbar_workspaces = true\n";
+        let paths = temp_paths("preset", "yasb_enabled = true\n", nav);
         let mut app = App::load(paths.clone());
         let islands = BAR_PRESETS.iter().find(|p| p.name == "islands").unwrap();
         app.apply_preset(islands);
         assert!(app.error.is_none(), "{:?}", app.error);
+        assert!(app.disk.bar_enabled);
+        assert!(!app.disk.taskbar_workspaces && !app.disk.yasb_enabled);
         let bak = paths[1].with_file_name("navbar.conf.bak");
         assert_eq!(std::fs::read_to_string(&bak).unwrap(), nav);
         let text = std::fs::read_to_string(&paths[1]).unwrap();
@@ -10998,8 +11112,9 @@ key_close_window = F4
         assert_eq!(std::fs::read_to_string(&bak).unwrap(), nav);
         app.undo();
         app.undo();
-        let back = parse_pair("", &std::fs::read_to_string(&paths[1]).unwrap());
+        let back = &app.disk;
         assert_eq!(back.bar_height, 30);
+        assert!(!back.bar_enabled && back.taskbar_workspaces && back.yasb_enabled);
         // The emptied shape line reads as none: floating decides again.
         assert_eq!(back.effective_bar_shape(), "floating");
         assert!(app.error.is_none(), "{:?}", app.error);
@@ -11317,6 +11432,9 @@ key_close_window = F4
                             let w = ui.min_rect().width();
                             assert!(w <= width as f32 + 0.5, "{what} is {w} px in {width}");
                         };
+                        BarMode::Taskbar.apply(&mut c);
+                        bar_mode_row(ui, &mut f, &mut c);
+                        fits(ui, "status bar choices");
                         when(ui, &mut f, true, |ui, f| {
                             pill_colors(ui, f, &mut c, &d, &roles)
                         });
@@ -11334,9 +11452,6 @@ key_close_window = F4
                         fits(ui, "workspaces, screens");
                         click_rows(ui, &mut f, &mut c, &d);
                         fits(ui, "click actions");
-                        c.taskbar_workspaces = true;
-                        taskbar_rows(ui, &mut f, &mut c, &d);
-                        fits(ui, "taskbar controls");
                     });
                 });
             });

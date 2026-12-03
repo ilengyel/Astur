@@ -161,7 +161,6 @@ pub struct Config {
     pub window_rules: Vec<WindowRule>,
     pub bar_enabled: bool,         // draw the status bar on every monitor
     pub taskbar_workspaces: bool,  // workspace-only overlay on the Windows taskbar
-    pub taskbar_offset: i32,       // logical px from the taskbar's left/top edge
     pub bar_height: i32,           // bar thickness in px (work area is reserved for it)
     pub bar_bottom: bool,          // dock the bar at the bottom instead of the top
     pub bar_font_size: i32,        // text height in px; 0 = auto from bar_height
@@ -1253,7 +1252,6 @@ impl Config {
             window_rules: Vec::new(),
             bar_enabled: true,
             taskbar_workspaces: false,
-            taskbar_offset: 0,
             bar_height: 28,
             bar_bottom: false,
             bar_font_size: 0,
@@ -1791,7 +1789,7 @@ ipc_allow_launch = false
 # WebSocket server on 127.0.0.1 only; independent of the named-pipe API above.
 # Local processes can read workspace/window handles and switch workspaces.
 # Browser origins and arbitrary launch commands are rejected. Hot-reloaded.
-# Disable Astur's bar in navbar.conf when replacing it with YASB.
+# For YASB alone, set enabled = false and taskbar_workspaces = false in navbar.conf.
 yasb_enabled = false
 yasb_port = 6123
 
@@ -1924,15 +1922,14 @@ const DEFAULT_NAVBAR: &str = "\
 enabled = true
 # Workspace-only overlay on the Windows taskbar, independent of enabled.
 # Set enabled = false to replace the top bar. Supports all four taskbar edges.
-# No space is reserved in Explorer: adjust offset to an unused area.
+# With centered Windows taskbar icons, the strip starts at the left/top.
+# Otherwise it sits beside the status area, or at the right/bottom if absent.
+# Explorer reserves no space for the strip.
 # Reuses monitors, workspace labels/style/width, hide-empty and wheel settings.
 # Vertical taskbars stack upright labels in taskbar-width buttons.
 # workspace_width sets cell width horizontally, height vertically.
 # Long labels are clipped to the button; app icons are not shown.
 taskbar_workspaces = false
-# Distance from the left edge, or top on vertical taskbars. int 0 - 10000
-# For low horizontal offsets, set Windows taskbar alignment to Center.
-taskbar_offset = 0
 # Bar thickness in pixels.  int 0 - 200  (0 also disables it)
 height = 28
 # Dock the bars at the bottom of each screen instead of the top.  bool
@@ -3106,11 +3103,6 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
             // ---- navbar (navbar.conf, unprefixed) and legacy bar_* aliases ----
             "enabled" | "bar_enabled" => c.bar_enabled = parse_bool(v),
             "taskbar_workspaces" => c.taskbar_workspaces = parse_bool(v),
-            "taskbar_offset" => {
-                if let Ok(n) = v.parse::<i32>() {
-                    c.taskbar_offset = n.clamp(0, 10000);
-                }
-            }
             "height" | "bar_height" => {
                 if let Ok(n) = v.parse::<i32>() {
                     c.bar_height = n.clamp(0, 200);
@@ -3544,7 +3536,6 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
         window_rules,
         bar_enabled,
         taskbar_workspaces,
-        taskbar_offset,
         bar_height,
         bar_bottom,
         bar_font_size,
@@ -3661,7 +3652,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     // would reach it through the manager's next bar update anyway; statics
     // read at paint (padding, cell width, gap, radius, fonts) need the rebuild.
     diff!(bar: bar_enabled, bar_height, bar_bottom, bar_font_size, bar_font_name, bar_padding);
-    diff!(bar: taskbar_workspaces, taskbar_offset);
+    diff!(bar: taskbar_workspaces);
     diff!(bar: bar_floating, bar_margin, bar_radius, bar_autohide, bar_wheel_ws);
     diff!(bar: bar_show_title, bar_show_clock, bar_clock_24h, bar_show_layout, bar_show_date);
     diff!(bar: bar_show_cpu, bar_show_mem, bar_show_battery, bar_show_net, bar_show_volume);
@@ -5211,14 +5202,9 @@ outer_gap = 4
     fn taskbar_workspaces_are_opt_in_and_reload_without_retiling() {
         let base = default_config();
         assert!(!base.taskbar_workspaces);
-        let c = parse_pair(
-            "",
-            "enabled = false\ntaskbar_workspaces = true\ntaskbar_offset = 240",
-        );
+        let c = parse_pair("", "enabled = false\ntaskbar_workspaces = true");
         assert!(!c.bar_enabled);
         assert!(c.taskbar_workspaces);
-        assert_eq!(c.taskbar_offset, 240);
-        assert!(c.unknown_keys.is_empty());
         let off = parse_pair("", "enabled = false");
         assert_eq!(
             reload_groups(&off, &c),
@@ -5227,8 +5213,14 @@ outer_gap = 4
                 ..Default::default()
             }
         );
-        assert_eq!(parse_text("taskbar_offset = -1").taskbar_offset, 0);
-        assert_eq!(parse_text("taskbar_offset = 99999").taskbar_offset, 10000);
+    }
+
+    #[test]
+    fn manual_bar_flags_can_be_combined() {
+        let wm = "yasb_enabled = true";
+        let nav = "enabled = true\ntaskbar_workspaces = true";
+        let c = parse_pair(wm, nav);
+        assert!(c.bar_enabled && c.taskbar_workspaces && c.yasb_enabled);
     }
 
     #[test]

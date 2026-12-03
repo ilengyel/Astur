@@ -6,11 +6,11 @@ GlazeWM process, helper script, or custom plugin is required.
 
 ## Setup
 
-In **Astur Settings > Integrations**, turn on **YASB workspaces** and choose the
-port (changes apply as you make them). The same page can copy the server
-address, widget YAML with your selected port, and example CSS. Follow its YASB
-setup steps, then on the **Status bar** page set **Status bar** to **YASB**.
-To restore the Astur bar, set it back to **Astur bar**.
+In **Astur Settings > Status bar**, choose **YASB**. Turning on **YASB workspaces**
+under **Integrations** does the same thing. Both replace the Astur bar or
+taskbar workspace strip. Use **Integrations** to choose a port and copy the
+server address, widget YAML and example CSS. To restore Astur's bar, choose
+**Astur bar** on the **Status bar** page.
 
 The settings exe embeds the examples, so these copy buttons work with a portable
 installation too. For manual configuration:
@@ -23,10 +23,11 @@ installation too. For manual configuration:
    yasb_port = 6123
    ```
 
-2. Disable Astur's built-in bar in `%USERPROFILE%\.astur\navbar.conf`:
+2. To show only YASB, disable both Astur bars in `%USERPROFILE%\.astur\navbar.conf`:
 
    ```ini
    enabled = false
+   taskbar_workspaces = false
    ```
 
    Both files hot-reload. `ipc_enabled` is separate and can stay false.
